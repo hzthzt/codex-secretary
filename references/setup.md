@@ -1,0 +1,59 @@
+# First-Time Setup, Butler Lifecycle & Environment Variables
+
+Use this reference when setting up `codex-secretary` for the first time, re-registering or troubleshooting the Desktop butler thread, or configuring optional environment variables.
+
+Resolve `$BRIDGE` to `<skill-dir>/scripts/codex-bridge.mjs` (for example, in PowerShell: `$BRIDGE = Join-Path $env:USERPROFILE ".gemini\config\skills\codex-secretary\scripts\codex-bridge.mjs"`).
+
+---
+
+## 1. First-Time Setup (Butler Bootstrap)
+
+1. In Codex Desktop App, add a dedicated empty folder as a project (e.g., `<YourButlerProject>`) so butler threads and `[sync]` refresh pings stay isolated from formal project sidebars.
+2. Create one new thread inside that project using a fast, low-cost model with `low` thinking effort, and send:
+   ```text
+   你是「Codex 桌面端线程调度管家」：绝不读代码、绝不跑终端，只按用户每条消息里的具体指令调用 mcp__codex_app__create_thread、mcp__codex_app__send_message_to_thread 或 mcp__codex_app__delete_thread，并严格输出要求的一行 JSON。
+   本条消息只是初始化，现在不要调用任何工具，直接回复 READY。
+   ```
+3. Copy its thread ID (`codex://threads/<butlerThreadId>`) and register it once:
+   ```powershell
+   node "$BRIDGE" app butler set <butlerThreadId> --cwd "<YourButlerProject>"
+   ```
+   This saves `~/.gemini/codex-bridge/butler.json` (auto-inheriting that thread's model and thinking effort). You can also store default task settings via `--default-model <model>` and `--default-thinking <level>`.
+
+---
+
+## 2. Butler Lifecycle (75k Context-Based Rotation & Auto-Cleanup)
+
+All butler threads ever created are tracked in `~/.gemini/codex-bridge/butler.json` (`history` array with `active` / `retired` / `deleted` status).
+
+- **Context-based auto-rotation (default `75000` tokens, no time TTL)**:
+  - **< 75k context tokens (`needsRotate: false`)**: `app new`, `app steer`, and `app refresh` **reuse** the active butler directly regardless of idle duration.
+  - **≥ 75k context tokens (`needsRotate: true`)**: `app new` / `app steer` / `app refresh` **automatically rotates** to a fresh lightweight butler (inheriting the configured butler model & `low` thinking) and marks the old one `retired`.
+- **Automatic cleanup of retired butlers**:
+  - On `app new` / `app refresh` / `app butler prune`, `codex-bridge.mjs` first attempts **zero-token** `codex delete --force` (succeeds whenever Desktop App is not holding the thread's writer lock).
+  - Any retired butler still locked by Desktop App is **piggybacked** (`mcp__codex_app__delete_thread`) into the active butler's next normal `[DISPATCH]` / `[REFRESH]` turn (zero extra turns) or batch-deleted in a single turn via `app butler prune`.
+
+Manual maintenance commands:
+
+```powershell
+node "$BRIDGE" app butler status
+node "$BRIDGE" app butler list
+node "$BRIDGE" app butler set <butlerThreadId> --cwd "<YourButlerProject>"
+node "$BRIDGE" app butler rotate
+node "$BRIDGE" app butler prune
+```
+
+---
+
+## 3. Optional Environment Variables
+
+- `CODEX_HOME`: Custom Codex data directory (default: `~/.codex`).
+- `CODEX_BRIDGE_STATE_DIR`: Custom bridge state/logs directory (default: `~/.gemini/codex-bridge`).
+- `CODEX_BIN`: Explicit path to the `codex` executable (auto-detected by default).
+- `CODEX_ACP_ENTRY`: Explicit path to `@agentclientprotocol/codex-acp/dist/index.js` (auto-detected by default).
+- `CODEX_BRIDGE_BUTLER_MODEL`: Optional default lightweight model for butler threads (if unset, inherits the model of your registered butler thread in `butler.json`).
+- `CODEX_BRIDGE_BUTLER_THINKING`: Butler reasoning effort (default: `low`).
+- `CODEX_BRIDGE_BUTLER_MAX_CONTEXT_TOKENS`: Context-token threshold before auto-rotating the butler to a fresh thread (default: `75000`; set `0` to disable auto-rotation).
+- `CODEX_BRIDGE_DEFAULT_MODEL`: Optional default model for newly created formal task threads (`app new`; overridden by `--model`, or stored in `butler.json` as `defaultTaskModel` via `app butler set ... --default-model <model>`).
+- `CODEX_BRIDGE_DEFAULT_THINKING`: Optional default reasoning effort for newly created formal task threads (`app new`; overridden by `--thinking`, or stored in `butler.json` as `defaultTaskThinking` via `app butler set ... --default-thinking <level>`).
+- `CODEX_BRIDGE_APP_POLL_MS`: Optional default poll interval in milliseconds for `app watch` / `app ask` (default: `1500`; overridden per call with `--poll-ms <ms>`).

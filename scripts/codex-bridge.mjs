@@ -14,11 +14,14 @@
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { EventEmitter } from "node:events";
+
+const requireSync = createRequire(import.meta.url);
 
 const PIPE_PATH =
   process.platform === "win32"
@@ -31,8 +34,14 @@ const LOGS_DIR = path.join(STATE_DIR, "logs");
 const DAEMON_META_PATH = path.join(STATE_DIR, "daemon.json");
 const DAEMON_STDERR_LOG = path.join(STATE_DIR, "daemon.log");
 const BUTLER_CONFIG_PATH = path.join(STATE_DIR, "butler.json");
+const WATCH_STATE_DIR = path.join(STATE_DIR, "watch");
+const WATCH_STATE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const DEFAULT_WATCH_TIMEOUT_SEC = 120;
+const DEFAULT_WATCH_STALL_TIMEOUT_SEC = 120;
+const DEFAULT_WATCH_ERROR_STREAK = 3;
 const CODEX_HOME = process.env.CODEX_HOME || path.join(HOME_DIR, ".codex");
 const CODEX_GLOBAL_STATE = path.join(CODEX_HOME, ".codex-global-state.json");
+const CODEX_GLOBAL_STATE_DB = path.join(CODEX_HOME, ".codex-global-state.sqlite");
 const CODEX_STATE_DB = path.join(CODEX_HOME, "state_5.sqlite");
 const CODEX_HISTORY_DB = path.join(CODEX_HOME, "thread_history_1.sqlite");
 
@@ -101,19 +110,73 @@ function ensureDirs() {
   fs.mkdirSync(LOGS_DIR, { recursive: true });
 }
 
-function readCodexProjects() {
+let _sqliteSyncCtor = undefined;
+function getSqliteDatabaseSyncNow() {
+  if (_sqliteSyncCtor !== undefined) return _sqliteSyncCtor;
   try {
-    if (!fs.existsSync(CODEX_GLOBAL_STATE)) return [];
-    const data = JSON.parse(fs.readFileSync(CODEX_GLOBAL_STATE, "utf8"));
-    const localProjects = data["local-projects"] || {};
-    return Object.values(localProjects).map((p) => ({
+    _sqliteSyncCtor = requireSync("node:sqlite").DatabaseSync || null;
+  } catch {
+    _sqliteSyncCtor = null;
+  }
+  return _sqliteSyncCtor;
+}
+
+function normalizeLocalProjectsMap(localProjects) {
+  if (!localProjects || typeof localProjects !== "object") return [];
+  return Object.values(localProjects)
+    .filter((p) => p && typeof p === "object" && p.id)
+    .map((p) => ({
       id: p.id,
       name: p.name,
       rootPaths: Array.isArray(p.rootPaths) ? p.rootPaths : [],
     }));
+}
+
+function readCodexProjectsFromSqlite() {
+  if (!fs.existsSync(CODEX_GLOBAL_STATE_DB)) return [];
+  const DatabaseSync = getSqliteDatabaseSyncNow();
+  if (!DatabaseSync) return [];
+  let db = null;
+  try {
+    db = new DatabaseSync(CODEX_GLOBAL_STATE_DB, { readOnly: true });
+    const row = db
+      .prepare("SELECT value FROM settings WHERE scope = 'global' AND key = 'local-projects' LIMIT 1")
+      .get();
+    if (!row || typeof row.value !== "string") return [];
+    return normalizeLocalProjectsMap(JSON.parse(row.value));
+  } catch {
+    return [];
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {}
+    }
+  }
+}
+
+function readCodexProjectsFromJson() {
+  try {
+    if (!fs.existsSync(CODEX_GLOBAL_STATE)) return [];
+    const data = JSON.parse(fs.readFileSync(CODEX_GLOBAL_STATE, "utf8"));
+    return normalizeLocalProjectsMap(data["local-projects"]);
   } catch {
     return [];
   }
+}
+
+function readCodexProjects() {
+  // Prefer newer .codex-global-state.sqlite, falling back to / merging legacy .codex-global-state.json
+  const byId = new Map();
+  for (const proj of readCodexProjectsFromSqlite()) {
+    byId.set(proj.id, proj);
+  }
+  for (const proj of readCodexProjectsFromJson()) {
+    if (!byId.has(proj.id)) {
+      byId.set(proj.id, proj);
+    }
+  }
+  return Array.from(byId.values());
 }
 
 function normalizeWinPath(p) {
@@ -463,6 +526,9 @@ class CodexAcpBridgeDaemon extends EventEmitter {
         session.replayedCount += 1;
         return;
       }
+
+      session.lastActivityAt = Date.now();
+      this.emit(`activity:${sessionId}`);
 
       const kind = update.sessionUpdate;
       const turn = session.activeTurn;
@@ -915,6 +981,15 @@ class CodexAcpBridgeDaemon extends EventEmitter {
       if (!s) throw new Error(`Session ${req.sessionId} is not loaded in daemon.`);
       const since = Number(req.since || 0);
       const timeoutMs = Number(req.timeoutSec || 60) * 1000;
+      const stallTimeoutMs =
+        Number.isFinite(Number(req.stallTimeoutSec)) && Number(req.stallTimeoutSec) > 0
+          ? Number(req.stallTimeoutSec) * 1000
+          : 0;
+      const errorStreakThreshold =
+        Number.isFinite(Number(req.errorStreak)) && Number(req.errorStreak) > 0
+          ? Math.floor(Number(req.errorStreak))
+          : 0;
+      const wakeOnFileChange = Boolean(req.wakeOnFileChange);
       const wakeTypes = new Set([
         "turn_completed",
         "turn_cancelled",
@@ -923,30 +998,72 @@ class CodexAcpBridgeDaemon extends EventEmitter {
       ]);
       if (req.wakeOnError) wakeTypes.add("tool_error");
 
+      const isAcpFileChangeEvent = (ev) => {
+        if (!ev || ev.type !== "tool_call") return false;
+        const k = String(ev.kind || "").toLowerCase();
+        if (k === "edit" || k === "write" || k === "delete" || k === "move") return true;
+        const title = String(ev.title || "").toLowerCase();
+        return /\b(apply_patch|write_file|edit_file|create_file|delete_file)\b/.test(title);
+      };
+
       const already = s.events.filter((e) => e.seq > since);
-      const hitNow = already.find((e) => wakeTypes.has(e.type));
-      if (hitNow || (!s.activeTurn && already.length > 0 && s.lastTurn)) {
+      let consecutiveErrors = 0;
+      let streakEvents = [];
+      let alreadyTrigger = null;
+      let alreadyExtra = {};
+
+      for (const ev of already) {
+        if (wakeTypes.has(ev.type)) {
+          alreadyTrigger = ev.type;
+          break;
+        }
+        if (wakeOnFileChange && isAcpFileChangeEvent(ev)) {
+          alreadyTrigger = "file_change";
+          alreadyExtra = { fileChangeEvent: ev };
+          break;
+        }
+        if (ev.type === "tool_error") {
+          consecutiveErrors += 1;
+          streakEvents.push(ev);
+          if (errorStreakThreshold > 0 && consecutiveErrors >= errorStreakThreshold) {
+            alreadyTrigger = "error_streak";
+            alreadyExtra = { errorStreak: consecutiveErrors, errorEvents: streakEvents };
+            break;
+          }
+        } else if (ev.type === "tool_call_done") {
+          consecutiveErrors = 0;
+          streakEvents = [];
+        }
+      }
+
+      if (alreadyTrigger || (!s.activeTurn && already.length > 0 && s.lastTurn)) {
         return {
           ok: true,
-          reason: hitNow ? hitNow.type : "idle",
+          reason: alreadyTrigger || "idle",
           sessionId: s.sessionId,
           latestSeq: s.seq,
           running: Boolean(s.activeTurn),
+          toolCallsSoFar: s.activeTurn ? s.activeTurn.toolCalls : s.lastTurn?.toolCalls || [],
           events: already,
           partialReply: s.activeTurn ? s.activeTurn.replyChunks.join("") : undefined,
-          lastReply: s.lastTurn?.reply,
+          lastReply: !s.activeTurn ? s.lastTurn?.reply : undefined,
+          ...alreadyExtra,
         };
       }
 
       return new Promise((resolve) => {
         const collected = [...already];
         let done = false;
+        let lastActivityAt = Date.now();
+        let stallTimer = null;
 
-        const finish = (reason) => {
+        const finish = (reason, extra = {}) => {
           if (done) return;
           done = true;
           clearTimeout(timer);
+          if (stallTimer) clearTimeout(stallTimer);
           this.off(`session:${s.sessionId}`, onEvent);
+          this.off(`activity:${s.sessionId}`, onActivity);
           resolve({
             ok: true,
             reason,
@@ -957,18 +1074,55 @@ class CodexAcpBridgeDaemon extends EventEmitter {
             partialReply: s.activeTurn ? s.activeTurn.replyChunks.join("") : undefined,
             lastReply: !s.activeTurn ? s.lastTurn?.reply : undefined,
             events: collected,
+            ...extra,
           });
+        };
+
+        const armStallTimer = () => {
+          if (stallTimeoutMs <= 0) return;
+          if (stallTimer) clearTimeout(stallTimer);
+          stallTimer = setTimeout(() => {
+            finish("stall_timeout", {
+              stalledForSec: Math.round((Date.now() - lastActivityAt) / 1000),
+            });
+          }, stallTimeoutMs);
+        };
+
+        const onActivity = () => {
+          lastActivityAt = Date.now();
+          armStallTimer();
         };
 
         const onEvent = (ev) => {
           if (ev.seq <= since) return;
           collected.push(ev);
+          onActivity();
           if (wakeTypes.has(ev.type)) {
             finish(ev.type);
+            return;
+          }
+          if (wakeOnFileChange && isAcpFileChangeEvent(ev)) {
+            finish("file_change", { fileChangeEvent: ev });
+            return;
+          }
+          if (ev.type === "tool_error") {
+            consecutiveErrors += 1;
+            streakEvents.push(ev);
+            if (errorStreakThreshold > 0 && consecutiveErrors >= errorStreakThreshold) {
+              finish("error_streak", {
+                errorStreak: consecutiveErrors,
+                errorEvents: streakEvents,
+              });
+            }
+          } else if (ev.type === "tool_call_done") {
+            consecutiveErrors = 0;
+            streakEvents = [];
           }
         };
 
         this.on(`session:${s.sessionId}`, onEvent);
+        this.on(`activity:${s.sessionId}`, onActivity);
+        armStallTimer();
         const timer = setTimeout(() => finish("timeout"), timeoutMs);
       });
     }
@@ -1877,13 +2031,205 @@ async function pollAppThreadIncremental(threadId, { sinceOrdinal = 0, updatedCur
   });
 }
 
+function sanitizeSessionFileId(sessionId) {
+  return String(sessionId || "").replace(/[^a-zA-Z0-9._-]/g, "_");
+}
+
+function getWatchStatePath(sessionId) {
+  return path.join(WATCH_STATE_DIR, `${sanitizeSessionFileId(sessionId)}.json`);
+}
+
+function readWatchState(sessionId) {
+  if (!sessionId) return null;
+  const filePath = getWatchStatePath(sessionId);
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function pruneStaleWatchStates(ttlMs = WATCH_STATE_TTL_MS) {
+  try {
+    if (!fs.existsSync(WATCH_STATE_DIR)) return;
+    const now = Date.now();
+    for (const name of fs.readdirSync(WATCH_STATE_DIR)) {
+      if (!name.endsWith(".json")) continue;
+      const full = path.join(WATCH_STATE_DIR, name);
+      try {
+        const st = fs.statSync(full);
+        if (now - st.mtimeMs > ttlMs) fs.unlinkSync(full);
+      } catch {}
+    }
+  } catch {}
+}
+
+function writeWatchState(sessionId, patch) {
+  if (!sessionId) return null;
+  fs.mkdirSync(WATCH_STATE_DIR, { recursive: true });
+  const prev = readWatchState(sessionId) || {};
+  const next = {
+    ...prev,
+    ...patch,
+    sessionId,
+    updatedAt: new Date().toISOString(),
+  };
+  const filePath = getWatchStatePath(sessionId);
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(next, null, 2), "utf8");
+  try {
+    fs.renameSync(tmpPath, filePath);
+  } catch {
+    fs.writeFileSync(filePath, JSON.stringify(next, null, 2), "utf8");
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {}
+  }
+  pruneStaleWatchStates();
+  return next;
+}
+
+function deleteWatchState(sessionId) {
+  if (!sessionId) return false;
+  const filePath = getWatchStatePath(sessionId);
+  try {
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+function parseOptionalNumberFlag(val) {
+  if (val === undefined || val === null || val === true || val === false || val === "") return undefined;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+function resolveWatchConfig(sessionId, flags = {}, { mode = "app", defaultTimeoutSec = DEFAULT_WATCH_TIMEOUT_SEC } = {}) {
+  const saved = readWatchState(sessionId) || {};
+  const explicitTimeout = parseOptionalNumberFlag(flags.timeout);
+  const explicitStall = parseOptionalNumberFlag(flags["stall-timeout"]);
+  const explicitStreak = parseOptionalNumberFlag(flags["error-streak"]);
+  const explicitPollMs = parseOptionalNumberFlag(flags["poll-ms"]);
+  const explicitSince = parseOptionalNumberFlag(flags.since);
+  const explicitPrevTurns = parseOptionalNumberFlag(flags["prev-turns"]);
+
+  const timeoutSec =
+    explicitTimeout !== undefined && explicitTimeout > 0
+      ? explicitTimeout
+      : Number.isFinite(saved.timeoutSec) && saved.timeoutSec > 0
+        ? saved.timeoutSec
+        : defaultTimeoutSec;
+
+  const stallTimeoutSec =
+    explicitStall !== undefined && explicitStall >= 0
+      ? explicitStall
+      : Number.isFinite(saved.stallTimeoutSec) && saved.stallTimeoutSec >= 0
+        ? saved.stallTimeoutSec
+        : DEFAULT_WATCH_STALL_TIMEOUT_SEC;
+
+  const errorStreak =
+    explicitStreak !== undefined && explicitStreak >= 0
+      ? Math.floor(explicitStreak)
+      : Number.isFinite(saved.errorStreak) && saved.errorStreak >= 0
+        ? Math.floor(saved.errorStreak)
+        : DEFAULT_WATCH_ERROR_STREAK;
+
+  const wakeOnError = flags["no-wake-on-error"]
+    ? false
+    : flags["wake-on-error"]
+      ? true
+      : typeof saved.wakeOnError === "boolean"
+        ? saved.wakeOnError
+        : false;
+
+  const wakeOnFileChange = flags["no-wake-on-file-change"]
+    ? false
+    : flags["wake-on-file-change"]
+      ? true
+      : typeof saved.wakeOnFileChange === "boolean"
+        ? saved.wakeOnFileChange
+        : false;
+
+  const pollMs =
+    explicitPollMs !== undefined && explicitPollMs >= 100
+      ? Math.floor(explicitPollMs)
+      : Number.isFinite(saved.pollMs) && saved.pollMs >= 100
+        ? Math.floor(saved.pollMs)
+        : DEFAULT_APP_POLL_MS;
+
+  if (mode === "acp") {
+    const sinceSeq =
+      explicitSince !== undefined && explicitSince >= 0
+        ? Math.floor(explicitSince)
+        : Number.isFinite(saved.sinceSeq) && saved.sinceSeq >= 0
+          ? Math.floor(saved.sinceSeq)
+          : 0;
+    return {
+      mode: "acp",
+      sinceSeq,
+      timeoutSec,
+      stallTimeoutSec,
+      errorStreak,
+      wakeOnError,
+      wakeOnFileChange,
+    };
+  }
+
+  const sinceOrdinal =
+    explicitSince !== undefined && explicitSince >= 0
+      ? Math.floor(explicitSince)
+      : Number.isFinite(saved.sinceOrdinal) && saved.sinceOrdinal >= 0
+        ? Math.floor(saved.sinceOrdinal)
+        : 0;
+
+  const prevTurnCount =
+    explicitPrevTurns !== undefined && explicitPrevTurns >= 0
+      ? Math.floor(explicitPrevTurns)
+      : saved.prevTurnCount !== undefined && saved.prevTurnCount !== null && Number.isFinite(saved.prevTurnCount)
+        ? Math.floor(saved.prevTurnCount)
+        : null;
+
+  return {
+    mode: "app",
+    sinceOrdinal,
+    prevTurnCount,
+    timeoutSec,
+    stallTimeoutSec,
+    errorStreak,
+    wakeOnError,
+    wakeOnFileChange,
+    pollMs,
+  };
+}
+
+function isAppToolFinished(summary) {
+  if (!summary) return false;
+  if (summary.type !== "commandExecution" && summary.type !== "mcpToolCall" && summary.type !== "fileChange") {
+    return false;
+  }
+  if (summary.status === "inProgress") return false;
+  if (summary.completedAtMs != null) return true;
+  if (summary.status === "completed" || summary.status === "failed" || summary.status === "error") return true;
+  if (summary.type === "commandExecution" && typeof summary.exitCode === "number") return true;
+  if (summary.type === "mcpToolCall" && summary.error != null) return true;
+  return false;
+}
+
 async function watchAppThread(
   threadId,
   {
     sinceOrdinal = 0,
     prevTurnCount = null,
     timeoutSec = 60,
+    stallTimeoutSec = 0,
+    errorStreak = 0,
     wakeOnError = false,
+    wakeOnFileChange = false,
     pollMs = DEFAULT_APP_POLL_MS,
   } = {}
 ) {
@@ -1893,6 +2239,14 @@ async function watchAppThread(
       : DEFAULT_APP_POLL_MS;
   const forceCheckMs = Math.min(Math.max(safePollMs * 2, 1000), 3000);
   const deadline = Date.now() + Number(timeoutSec || 60) * 1000;
+  const stallTimeoutMs =
+    Number.isFinite(Number(stallTimeoutSec)) && Number(stallTimeoutSec) > 0
+      ? Number(stallTimeoutSec) * 1000
+      : 0;
+  const errorStreakThreshold =
+    Number.isFinite(Number(errorStreak)) && Number(errorStreak) > 0
+      ? Math.floor(Number(errorStreak))
+      : 0;
 
   const itemsByOrdinal = new Map();
   let updatedCursor = 0;
@@ -1900,6 +2254,9 @@ async function watchAppThread(
   let lastFileSig = null;
   let lastDbCheckAt = 0;
   let lastState = null;
+  let lastActivityAt = Date.now();
+  let prevLatestUpdatedOrdinal = 0;
+  let prevTurnCountSeen = 0;
 
   const summarizeCollected = () => {
     const items = [...itemsByOrdinal.values()].sort((a, b) => a.ordinal - b.ordinal);
@@ -1913,14 +2270,17 @@ async function watchAppThread(
 
   while (true) {
     const now = Date.now();
+    const stallDeadline = stallTimeoutMs > 0 ? lastActivityAt + stallTimeoutMs : Infinity;
     const fileSig = getSqliteFileSignature(CODEX_HISTORY_DB);
     const shouldQueryDb =
       initialFetch ||
       fileSig !== lastFileSig ||
       now - lastDbCheckAt >= forceCheckMs ||
-      now >= deadline;
+      now >= deadline ||
+      now >= stallDeadline;
 
     if (shouldQueryDb) {
+      const wasInitial = initialFetch;
       const state = await pollAppThreadIncremental(threadId, {
         sinceOrdinal,
         updatedCursor,
@@ -1930,6 +2290,19 @@ async function watchAppThread(
       lastFileSig = fileSig;
       lastDbCheckAt = Date.now();
       initialFetch = false;
+
+      if (wasInitial) {
+        prevLatestUpdatedOrdinal = state.latestUpdatedOrdinal;
+        prevTurnCountSeen = state.turnCount;
+      } else if (
+        state.latestUpdatedOrdinal > prevLatestUpdatedOrdinal ||
+        state.turnCount > prevTurnCountSeen ||
+        state.deltaItems.length > 0
+      ) {
+        lastActivityAt = Date.now();
+        prevLatestUpdatedOrdinal = state.latestUpdatedOrdinal;
+        prevTurnCountSeen = state.turnCount;
+      }
 
       if (state.latestUpdatedOrdinal > updatedCursor) {
         updatedCursor = state.latestUpdatedOrdinal;
@@ -1966,6 +2339,26 @@ async function watchAppThread(
         };
       }
 
+      if (wakeOnFileChange && state.deltaItems.length > 0) {
+        const fileChangeItem = state.deltaItems.find((i) => i.type === "fileChange");
+        if (fileChangeItem) {
+          const { items, toolCalls, newReply } = summarizeCollected();
+          return {
+            ok: true,
+            reason: "file_change",
+            sessionId: threadId,
+            turnCount: state.turnCount,
+            latestOrdinal: state.latestOrdinal,
+            running: state.running,
+            turn: targetTurn,
+            fileChangeItem,
+            toolCallsSoFar: toolCalls,
+            partialReply: newReply,
+            items,
+          };
+        }
+      }
+
       if (wakeOnError && state.deltaItems.length > 0) {
         const errItem = state.deltaItems.find(isAppItemError);
         if (errItem) {
@@ -1985,9 +2378,63 @@ async function watchAppThread(
           };
         }
       }
+
+      if (errorStreakThreshold > 0 && state.deltaItems.length > 0) {
+        const { items, toolCalls, newReply } = summarizeCollected();
+        let streak = 0;
+        let streakItems = [];
+        for (const item of toolCalls) {
+          if (!isAppToolFinished(item)) continue;
+          if (isAppItemError(item)) {
+            streak += 1;
+            streakItems.push(item);
+          } else {
+            streak = 0;
+            streakItems = [];
+          }
+        }
+        if (streak >= errorStreakThreshold) {
+          return {
+            ok: true,
+            reason: "error_streak",
+            sessionId: threadId,
+            turnCount: state.turnCount,
+            latestOrdinal: state.latestOrdinal,
+            running: state.running,
+            turn: targetTurn,
+            errorStreak: streak,
+            errorItems: streakItems,
+            toolCallsSoFar: toolCalls,
+            partialReply: newReply,
+            items,
+          };
+        }
+      }
     }
 
-    if (Date.now() >= deadline) {
+    const nowAfter = Date.now();
+    if (stallTimeoutMs > 0 && nowAfter - lastActivityAt >= stallTimeoutMs) {
+      const targetTurn =
+        prevTurnCount !== null && prevTurnCount !== undefined
+          ? lastState.turns[prevTurnCount] || null
+          : lastState.latestTurn;
+      const { items, toolCalls, newReply } = summarizeCollected();
+      return {
+        ok: true,
+        reason: "stall_timeout",
+        stalledForSec: Math.round((nowAfter - lastActivityAt) / 1000),
+        sessionId: threadId,
+        turnCount: lastState.turnCount,
+        latestOrdinal: lastState.latestOrdinal,
+        running: lastState.running,
+        turn: targetTurn,
+        toolCallsSoFar: toolCalls,
+        partialReply: newReply,
+        items,
+      };
+    }
+
+    if (nowAfter >= deadline) {
       const targetTurn =
         prevTurnCount !== null && prevTurnCount !== undefined
           ? lastState.turns[prevTurnCount] || null
@@ -2013,7 +2460,8 @@ async function watchAppThread(
       };
     }
 
-    const remainingMs = deadline - Date.now();
+    const nextWakeAt = stallTimeoutMs > 0 ? Math.min(deadline, lastActivityAt + stallTimeoutMs) : deadline;
+    const remainingMs = nextWakeAt - nowAfter;
     if (remainingMs > 0) {
       await new Promise((r) => setTimeout(r, Math.min(safePollMs, remainingMs)));
     }
@@ -2356,6 +2804,18 @@ async function handleAppCommand(positional, flags, callerCwd) {
       }
     }
 
+    writeWatchState(newThreadId, {
+      mode: "app",
+      sinceOrdinal: 0,
+      prevTurnCount: 0,
+      timeoutSec: DEFAULT_WATCH_TIMEOUT_SEC,
+      stallTimeoutSec: DEFAULT_WATCH_STALL_TIMEOUT_SEC,
+      errorStreak: DEFAULT_WATCH_ERROR_STREAK,
+      wakeOnError: Boolean(flags["wake-on-error"]),
+      wakeOnFileChange: Boolean(flags["wake-on-file-change"]),
+      pollMs: DEFAULT_APP_POLL_MS,
+    });
+
     return {
       ok: true,
       mode: "desktop-soft-takeover",
@@ -2541,6 +3001,14 @@ async function handleAppCommand(positional, flags, callerCwd) {
       }
     }
 
+    if (!before.running) {
+      writeWatchState(sessionId, {
+        mode: "app",
+        sinceOrdinal: before.latestOrdinal,
+        prevTurnCount: before.turnCount,
+      });
+    }
+
     return {
       ok: true,
       mode: "desktop-soft-takeover",
@@ -2572,6 +3040,20 @@ async function handleAppCommand(positional, flags, callerCwd) {
       flags.cwd ||
       (before.meta?.cwd ? before.meta.cwd.replace(/^\\\\\?\\/, "") : callerCwd);
     const qRes = await runCodexQueueFallback(sessionId, text, targetCwd);
+    if (qRes.ok) {
+      const cfg = resolveWatchConfig(sessionId, flags, { mode: "app" });
+      writeWatchState(sessionId, {
+        mode: "app",
+        sinceOrdinal: before.latestOrdinal,
+        prevTurnCount: before.turnCount,
+        timeoutSec: cfg.timeoutSec,
+        stallTimeoutSec: cfg.stallTimeoutSec,
+        errorStreak: cfg.errorStreak,
+        wakeOnError: cfg.wakeOnError,
+        wakeOnFileChange: cfg.wakeOnFileChange,
+        pollMs: cfg.pollMs,
+      });
+    }
     return {
       ok: qRes.ok,
       sessionId,
@@ -2583,14 +3065,42 @@ async function handleAppCommand(positional, flags, callerCwd) {
 
   if (sub === "watch") {
     const sessionId = positional[1];
-    if (!sessionId) throw new Error("Usage: codex-bridge.mjs app watch <sessionId> [--since <ord>] [--prev-turns <n>] [--timeout <sec>] [--poll-ms <ms>] [--wake-on-error]");
-    return watchAppThread(sessionId, {
-      sinceOrdinal: flags.since !== undefined ? Number(flags.since) : 0,
-      prevTurnCount: flags["prev-turns"] !== undefined ? Number(flags["prev-turns"]) : null,
-      timeoutSec: flags.timeout ? Number(flags.timeout) : 60,
-      wakeOnError: Boolean(flags["wake-on-error"]),
-      pollMs: flags["poll-ms"] ? Number(flags["poll-ms"]) : DEFAULT_APP_POLL_MS,
+    if (!sessionId) throw new Error("Usage: codex-bridge.mjs app watch <sessionId> [--since <ord>] [--prev-turns <n>] [--timeout <sec>] [--stall-timeout <sec>] [--error-streak <n>] [--wake-on-file-change|--no-wake-on-file-change] [--wake-on-error|--no-wake-on-error] [--poll-ms <ms>]");
+    const cfg = resolveWatchConfig(sessionId, flags, { mode: "app" });
+    const res = await watchAppThread(sessionId, cfg);
+    const nextSinceOrdinal =
+      typeof res.latestOrdinal === "number" ? res.latestOrdinal : cfg.sinceOrdinal;
+    const nextPrevTurnCount = res.running
+      ? cfg.prevTurnCount
+      : typeof res.turnCount === "number"
+        ? res.turnCount
+        : cfg.prevTurnCount;
+    writeWatchState(sessionId, {
+      mode: "app",
+      sinceOrdinal: nextSinceOrdinal,
+      prevTurnCount: nextPrevTurnCount,
+      timeoutSec: cfg.timeoutSec,
+      stallTimeoutSec: cfg.stallTimeoutSec,
+      errorStreak: cfg.errorStreak,
+      wakeOnError: cfg.wakeOnError,
+      wakeOnFileChange: cfg.wakeOnFileChange,
+      pollMs: cfg.pollMs,
     });
+    return {
+      ...res,
+      watchConfig: {
+        timeoutSec: cfg.timeoutSec,
+        stallTimeoutSec: cfg.stallTimeoutSec,
+        errorStreak: cfg.errorStreak,
+        wakeOnError: cfg.wakeOnError,
+        wakeOnFileChange: cfg.wakeOnFileChange,
+        pollMs: cfg.pollMs,
+        sinceOrdinalUsed: cfg.sinceOrdinal,
+        nextSinceOrdinal,
+        prevTurnCountUsed: cfg.prevTurnCount,
+        nextPrevTurnCount,
+      },
+    };
   }
 
   if (sub === "ask") {
@@ -2605,13 +3115,46 @@ async function handleAppCommand(positional, flags, callerCwd) {
     if (!qRes.ok) {
       return { ok: false, sessionId, queue: qRes };
     }
-    return watchAppThread(sessionId, {
+    const cfg = resolveWatchConfig(sessionId, flags, { mode: "app" });
+    const runCfg = {
+      ...cfg,
       sinceOrdinal: before.latestOrdinal,
       prevTurnCount: before.turnCount,
-      timeoutSec: flags.timeout ? Number(flags.timeout) : 120,
-      wakeOnError: Boolean(flags["wake-on-error"]),
-      pollMs: flags["poll-ms"] ? Number(flags["poll-ms"]) : DEFAULT_APP_POLL_MS,
+    };
+    const res = await watchAppThread(sessionId, runCfg);
+    const nextSinceOrdinal =
+      typeof res.latestOrdinal === "number" ? res.latestOrdinal : runCfg.sinceOrdinal;
+    const nextPrevTurnCount = res.running
+      ? runCfg.prevTurnCount
+      : typeof res.turnCount === "number"
+        ? res.turnCount
+        : runCfg.prevTurnCount;
+    writeWatchState(sessionId, {
+      mode: "app",
+      sinceOrdinal: nextSinceOrdinal,
+      prevTurnCount: nextPrevTurnCount,
+      timeoutSec: cfg.timeoutSec,
+      stallTimeoutSec: cfg.stallTimeoutSec,
+      errorStreak: cfg.errorStreak,
+      wakeOnError: cfg.wakeOnError,
+      wakeOnFileChange: cfg.wakeOnFileChange,
+      pollMs: cfg.pollMs,
     });
+    return {
+      ...res,
+      watchConfig: {
+        timeoutSec: cfg.timeoutSec,
+        stallTimeoutSec: cfg.stallTimeoutSec,
+        errorStreak: cfg.errorStreak,
+        wakeOnError: cfg.wakeOnError,
+        wakeOnFileChange: cfg.wakeOnFileChange,
+        pollMs: cfg.pollMs,
+        sinceOrdinalUsed: runCfg.sinceOrdinal,
+        nextSinceOrdinal,
+        prevTurnCountUsed: runCfg.prevTurnCount,
+        nextPrevTurnCount,
+      },
+    };
   }
 
   if (sub === "status") {
@@ -2665,11 +3208,13 @@ async function handleAppCommand(positional, flags, callerCwd) {
           delRes.deletedThreads.some((d) => d.threadId === sessionId && d.deleted) ||
           Boolean(delRes.parsedJson?.ok);
         if (deleted) {
+          deleteWatchState(sessionId);
           return { ok: true, method: "mcp_delete_thread", sessionId, deleted: true };
         }
       } catch {}
     }
     const cliDel = await runCodexDeleteCli(sessionId);
+    if (cliDel.ok) deleteWatchState(sessionId);
     return { ok: cliDel.ok, method: "cli_delete", sessionId, ...cliDel };
   }
 
@@ -2690,7 +3235,7 @@ Usage (ACP Full-Control Mode):
   node codex-bridge.mjs load <sessionId> [--cwd <dir-or-project>] [--mode <mode>] [--approval auto|manual]
   node codex-bridge.mjs ask <sessionId> (--text "..." | --text-file <file> | --stdin)
   node codex-bridge.mjs send <sessionId> (--text "..." | --text-file <file> | --stdin)
-  node codex-bridge.mjs watch <sessionId> [--since <seq>] [--timeout <sec>] [--wake-on-error]
+  node codex-bridge.mjs watch <sessionId> [--since <seq>] [--timeout <sec>] [--stall-timeout <sec>] [--error-streak <n>] [--wake-on-file-change|--no-wake-on-file-change] [--wake-on-error|--no-wake-on-error]
   node codex-bridge.mjs steer <sessionId> (--text "..." | --text-file <file> | --stdin)
   node codex-bridge.mjs cancel <sessionId>
   node codex-bridge.mjs status [sessionId]
@@ -2706,8 +3251,8 @@ Usage (Desktop App Soft-Takeover Mode — Instant Sidebar Visibility):
   node codex-bridge.mjs app new [--cwd <dir-or-project>] [--title "..."] [--model <m>] [--thinking <low|medium|high>] [--rotate | --no-rotate] [--keep-retired] (--text "..." | --stdin)
   node codex-bridge.mjs app steer <sessionId> [--model <m>] [--thinking <low|medium|high|xhigh>] [--rotate | --no-rotate] [--keep-retired] (--text "..." | --text-file <file> | --stdin)
   node codex-bridge.mjs app send <sessionId> (--text "..." | --text-file <file> | --stdin) [--cwd <dir-or-project>]
-  node codex-bridge.mjs app ask <sessionId> (--text "..." | --text-file <file> | --stdin) [--cwd <dir-or-project>] [--timeout <sec>] [--poll-ms <ms>]
-  node codex-bridge.mjs app watch <sessionId> [--since <ordinal>] [--prev-turns <n>] [--timeout <sec>] [--poll-ms <ms>] [--wake-on-error]
+  node codex-bridge.mjs app ask <sessionId> (--text "..." | --text-file <file> | --stdin) [--cwd <dir-or-project>] [--timeout <sec>] [--stall-timeout <sec>] [--error-streak <n>] [--wake-on-file-change|--no-wake-on-file-change] [--poll-ms <ms>]
+  node codex-bridge.mjs app watch <sessionId> [--since <ordinal>] [--prev-turns <n>] [--timeout <sec>] [--stall-timeout <sec>] [--error-streak <n>] [--wake-on-file-change|--no-wake-on-file-change] [--wake-on-error|--no-wake-on-error] [--poll-ms <ms>]
   node codex-bridge.mjs app status <sessionId> [--tail <n>]
   node codex-bridge.mjs app read <sessionId> [--since <ordinal> | --tail <n>]
   node codex-bridge.mjs app delete <sessionId> [--cli]
@@ -2859,15 +3404,20 @@ async function main() {
         tail: flags.tail ? Number(flags.tail) : undefined,
       };
       break;
-    case "watch":
+    case "watch": {
+      const watchCfg = resolveWatchConfig(positional[0], flags, { mode: "acp" });
       payload = {
         cmd: "watch",
         sessionId: positional[0],
-        since: flags.since ? Number(flags.since) : 0,
-        timeoutSec: flags.timeout ? Number(flags.timeout) : 60,
-        wakeOnError: Boolean(flags["wake-on-error"]),
+        since: watchCfg.sinceSeq,
+        timeoutSec: watchCfg.timeoutSec,
+        stallTimeoutSec: watchCfg.stallTimeoutSec,
+        errorStreak: watchCfg.errorStreak,
+        wakeOnError: watchCfg.wakeOnError,
+        wakeOnFileChange: watchCfg.wakeOnFileChange,
       };
       break;
+    }
     case "mode":
       payload = { cmd: "mode", sessionId: positional[0], mode: positional[1] };
       break;
@@ -2888,6 +3438,38 @@ async function main() {
   }
 
   const res = await sendIpc(payload);
+  if (command === "send" && res.ok && payload.sessionId) {
+    const cfg = resolveWatchConfig(payload.sessionId, flags, { mode: "acp" });
+    writeWatchState(payload.sessionId, {
+      mode: "acp",
+      sinceSeq: typeof res.seq === "number" ? res.seq : cfg.sinceSeq,
+      timeoutSec: cfg.timeoutSec,
+      stallTimeoutSec: cfg.stallTimeoutSec,
+      errorStreak: cfg.errorStreak,
+      wakeOnError: cfg.wakeOnError,
+      wakeOnFileChange: cfg.wakeOnFileChange,
+    });
+  } else if (command === "watch" && res.ok && payload.sessionId) {
+    const nextSinceSeq = typeof res.latestSeq === "number" ? res.latestSeq : payload.since;
+    writeWatchState(payload.sessionId, {
+      mode: "acp",
+      sinceSeq: nextSinceSeq,
+      timeoutSec: payload.timeoutSec,
+      stallTimeoutSec: payload.stallTimeoutSec,
+      errorStreak: payload.errorStreak,
+      wakeOnError: payload.wakeOnError,
+      wakeOnFileChange: payload.wakeOnFileChange,
+    });
+    res.watchConfig = {
+      timeoutSec: payload.timeoutSec,
+      stallTimeoutSec: payload.stallTimeoutSec,
+      errorStreak: payload.errorStreak,
+      wakeOnError: payload.wakeOnError,
+      wakeOnFileChange: payload.wakeOnFileChange,
+      sinceSeqUsed: payload.since,
+      nextSinceSeq,
+    };
+  }
   console.log(JSON.stringify(res, null, 2));
   if (!res.ok) process.exitCode = 1;
 }
