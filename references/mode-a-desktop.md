@@ -24,8 +24,9 @@ What `app new` does automatically:
 2. Runs a pre-flight butler health check (verifies the butler belongs to the butler project and is currently loaded in Codex Desktop; if Desktop evicted the idle butler thread, fails fast with the clickable `codex://threads/<butlerThreadId>` link so you can wake it in Desktop without piling up unconsumed queue messages).
 3. Checks the active butler's context-token threshold (default `75000` tokens; see [setup.md](./setup.md)) and auto-rotates to a fresh lightweight butler if needed. Override anytime with `--rotate` (force new butler) or `--no-rotate` (force reuse).
 4. Cleans up any `retired` butlers automatically (zero-token CLI delete first, guarded to butler project only; any Desktop-locked retired butlers are piggybacked into this same `[DISPATCH]` turn via `mcp__codex_app__delete_thread`).
-5. Optional flags: `--cwd "<ProjectOrPath>"`, `--title "..."`, `--model "<model>"`, `--thinking <low|medium|high|xhigh>`, `--timeout <sec>` (default `120`), `--rotate`, `--no-rotate`, `--keep-retired`, `--force-queue`.
-6. Returns `{ sessionId, uri, butlerThreadId, butlerCacheBefore, rotatedFrom, retiredCleaned }`. The formal thread is already running Turn 1 live in Codex Desktop App.
+5. **Two-step isolated dispatch (default)**: asks the butler to create the formal thread with only a tiny `READY` init prompt (so the butler **never** sees your engineering brief — eliminating prompt-injection / role-drift and saving butler tokens), then immediately queues your real prompt directly onto the new formal thread via `codex queue` and sets `prevTurnCount: 1` in watch state so `app watch` tracks Turn 2 directly. (Pass `--inline-prompt` only if you explicitly want the legacy single-turn inline dispatch.)
+6. Optional flags: `--cwd "<ProjectOrPath>"`, `--title "..."`, `--model "<model>"`, `--thinking <low|medium|high|xhigh>`, `--timeout <sec>` (default `120`), `--rotate`, `--no-rotate`, `--keep-retired`, `--force-queue`, `--inline-prompt`.
+7. Returns `{ sessionId, uri, dispatchMode, butlerThreadId, butlerCacheBefore, rotatedFrom, retiredCleaned }`. The formal thread is already created live in Codex Desktop App with your real task queued to run immediately.
 
 ---
 

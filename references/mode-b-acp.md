@@ -43,9 +43,11 @@ Prefer creating a dedicated session for secretary-managed work so it never colli
 
 ```powershell
 node "$BRIDGE" new
+# Optional explicit model/thinking override (otherwise auto-applies CODEX_BRIDGE_DEFAULT_MODEL / butler.json defaultTaskModel & defaultTaskThinking)
+node "$BRIDGE" new --model "<model>" --thinking high
 ```
 
-(Or override explicitly with `--cwd "<ProjectOrPath>"` when targeting another project.)
+(Or override explicitly with `--cwd "<ProjectOrPath>"` when targeting another project. You can also switch model/thinking on a loaded ACP session via `node "$BRIDGE" model <sessionId> <model> [--thinking <level>]`.)
 
 **Default ACP Sidebar Sync**: Whenever a new ACP session is created (and its first turn is dispatched via `send`/`ask` so it has a title in `state_5.sqlite`), run the standalone sidebar refresh command so Codex Desktop App displays the new thread immediately without a restart (skip only if no butler is configured or Desktop App is closed):
 
