@@ -21,10 +21,11 @@ On Windows PowerShell, always set UTF-8 encoding before piping Chinese/multi-lin
 
 What `app new` does automatically:
 1. Resolves the current workspace (or explicit `--cwd "<ProjectOrPath>"`) to its registered Codex `projectId`.
-2. Checks the active butler's context-token threshold (default `75000` tokens; see [setup.md](./setup.md)) and auto-rotates to a fresh lightweight butler if needed. Override anytime with `--rotate` (force new butler) or `--no-rotate` (force reuse).
-3. Cleans up any `retired` butlers automatically (zero-token CLI delete first; any Desktop-locked retired butlers are piggybacked into this same `[DISPATCH]` turn via `mcp__codex_app__delete_thread`).
-4. Optional flags: `--cwd "<ProjectOrPath>"`, `--title "..."`, `--model "<model>"`, `--thinking <low|medium|high|xhigh>`, `--rotate`, `--no-rotate`, `--keep-retired`.
-5. Returns `{ sessionId, uri, butlerThreadId, butlerCacheBefore, rotatedFrom, retiredCleaned }`. The formal thread is already running Turn 1 live in Codex Desktop App.
+2. Runs a pre-flight butler health check (verifies the butler belongs to the butler project and is currently loaded in Codex Desktop; if Desktop evicted the idle butler thread, fails fast with the clickable `codex://threads/<butlerThreadId>` link so you can wake it in Desktop without piling up unconsumed queue messages).
+3. Checks the active butler's context-token threshold (default `75000` tokens; see [setup.md](./setup.md)) and auto-rotates to a fresh lightweight butler if needed. Override anytime with `--rotate` (force new butler) or `--no-rotate` (force reuse).
+4. Cleans up any `retired` butlers automatically (zero-token CLI delete first, guarded to butler project only; any Desktop-locked retired butlers are piggybacked into this same `[DISPATCH]` turn via `mcp__codex_app__delete_thread`).
+5. Optional flags: `--cwd "<ProjectOrPath>"`, `--title "..."`, `--model "<model>"`, `--thinking <low|medium|high|xhigh>`, `--timeout <sec>` (default `120`), `--rotate`, `--no-rotate`, `--keep-retired`, `--force-queue`.
+6. Returns `{ sessionId, uri, butlerThreadId, butlerCacheBefore, rotatedFrom, retiredCleaned }`. The formal thread is already running Turn 1 live in Codex Desktop App.
 
 ---
 

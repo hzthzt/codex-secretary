@@ -44,11 +44,17 @@ const CODEX_GLOBAL_STATE = path.join(CODEX_HOME, ".codex-global-state.json");
 const CODEX_GLOBAL_STATE_DB = path.join(CODEX_HOME, ".codex-global-state.sqlite");
 const CODEX_STATE_DB = path.join(CODEX_HOME, "state_5.sqlite");
 const CODEX_HISTORY_DB = path.join(CODEX_HOME, "thread_history_1.sqlite");
+const CODEX_QUEUE_DB = path.join(CODEX_HOME, "queue_1.sqlite");
+const CODEX_WRITER_LOCKS_DIR = path.join(CODEX_HOME, "thread-writer-locks");
 
 const DEFAULT_MODE = process.env.CODEX_BRIDGE_DEFAULT_MODE || "agent-full-access";
 const DEFAULT_APPROVAL = process.env.CODEX_BRIDGE_APPROVAL || "auto"; // auto | manual
 const DEFAULT_BUTLER_MODEL = process.env.CODEX_BRIDGE_BUTLER_MODEL || null;
 const DEFAULT_BUTLER_THINKING = process.env.CODEX_BRIDGE_BUTLER_THINKING || "low";
+const DEFAULT_BUTLER_TIMEOUT_SEC = (() => {
+  const v = Number(process.env.CODEX_BRIDGE_BUTLER_TIMEOUT_SEC);
+  return Number.isFinite(v) && v >= 15 ? Math.floor(v) : 120;
+})();
 const DEFAULT_BUTLER_MAX_CONTEXT_TOKENS =
   process.env.CODEX_BRIDGE_BUTLER_MAX_CONTEXT_TOKENS !== undefined &&
   process.env.CODEX_BRIDGE_BUTLER_MAX_CONTEXT_TOKENS !== ""
@@ -1407,11 +1413,17 @@ async function runCodexQueueFallback(sessionId, text, cwdInput) {
     args.push("-C", resolveCwdInput(cwdInput));
   }
   const res = await runCodexCli(args);
+  const combined = [res.stdout, res.stderr].filter(Boolean).join("\n");
+  const warningLines = combined
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => /warn|failed to resume|could not|unable to|error/i.test(l));
   return {
     ok: res.stdout.includes("Queued message") || res.exitCode === 0,
     exitCode: res.exitCode,
     stdout: res.stdout,
     stderr: res.stderr,
+    resumeWarning: warningLines.length > 0 ? warningLines.join(" | ") : null,
   };
 }
 
@@ -1702,10 +1714,101 @@ function getRetiredButlerIds(cfg, excludeThreadId = null) {
     .map((h) => h.threadId);
 }
 
-async function tryCliDeleteRetiredButlers(ids) {
+function getThreadWriterLockPath(threadId) {
+  return path.join(CODEX_WRITER_LOCKS_DIR, `${threadId}.lock`);
+}
+
+function isThreadLoadedInDesktop(threadId) {
+  if (!threadId) return false;
+  try {
+    return fs.existsSync(getThreadWriterLockPath(threadId));
+  } catch {
+    return false;
+  }
+}
+
+async function countPendingQueuedItems(threadId) {
+  if (!threadId || !fs.existsSync(CODEX_QUEUE_DB)) return null;
+  try {
+    return await withReadOnlyDb(CODEX_QUEUE_DB, (db) => {
+      const row = db
+        .prepare("SELECT COUNT(*) AS c FROM queued_items WHERE thread_id = ?")
+        .get(threadId);
+      return Number(row?.c || 0);
+    });
+  } catch {
+    return null;
+  }
+}
+
+async function inspectButlerHealth(cfg) {
+  if (!cfg || !cfg.threadId) {
+    return {
+      existsInStateDb: false,
+      actualCwd: null,
+      projectMatch: false,
+      desktopLoaded: false,
+      lockFilePath: null,
+      pendingQueuedItems: null,
+      readyForModeA: false,
+      warning: "No butler thread configured.",
+    };
+  }
+  let meta = null;
+  try {
+    meta = await getAppThreadMeta(cfg.threadId);
+  } catch {}
+  const existsInStateDb = Boolean(meta);
+  const actualCwd = meta?.cwd ? String(meta.cwd).replace(/^\\\\\?\\/, "") : null;
+  const projectMatch = Boolean(
+    existsInStateDb &&
+      actualCwd &&
+      cfg.cwd &&
+      isSameOrSubPath(actualCwd, cfg.cwd) === "exact"
+  );
+  const lockFilePath = getThreadWriterLockPath(cfg.threadId);
+  const desktopLoaded = isThreadLoadedInDesktop(cfg.threadId);
+  const pendingQueuedItems = await countPendingQueuedItems(cfg.threadId);
+
+  let warning = null;
+  if (!existsInStateDb) {
+    warning = `Butler thread ${cfg.threadId} not found in Codex state DB (it may have been deleted). Create a new butler in Desktop App and run: app butler set <threadId> --cwd "${cfg.projectName || cfg.cwd}".`;
+  } else if (!projectMatch) {
+    warning = `Butler thread ${cfg.threadId} belongs to "${actualCwd}", which does not match configured butler project "${cfg.cwd}". Refusing to treat a foreign/formal thread as butler.`;
+  } else if (!desktopLoaded) {
+    warning = `Butler thread ${cfg.threadId} is not currently loaded in Codex Desktop (no active writer lock; Desktop unloads idle threads after inactivity). Click/open codex://threads/${cfg.threadId} in Codex Desktop App to wake it up, or switch to Mode B (ACP).`;
+  }
+
+  return {
+    existsInStateDb,
+    actualCwd,
+    projectMatch,
+    desktopLoaded,
+    lockFilePath,
+    pendingQueuedItems,
+    readyForModeA: existsInStateDb && projectMatch && desktopLoaded,
+    warning,
+  };
+}
+
+async function tryCliDeleteRetiredButlers(ids, expectedButlerCwd = null) {
   const cliDeleted = [];
   const stillLocked = [];
+  const skippedForeign = [];
   for (const id of ids) {
+    if (expectedButlerCwd) {
+      let meta = null;
+      try {
+        meta = await getAppThreadMeta(id);
+      } catch {}
+      if (meta?.cwd) {
+        const cleanCwd = String(meta.cwd).replace(/^\\\\\?\\/, "");
+        if (isSameOrSubPath(cleanCwd, expectedButlerCwd) !== "exact") {
+          skippedForeign.push({ threadId: id, cwd: cleanCwd, expectedButlerCwd });
+          continue;
+        }
+      }
+    }
     const res = await runCodexDeleteCli(id);
     if (res.ok) {
       markButlerHistoryDeleted(id);
@@ -1714,12 +1817,13 @@ async function tryCliDeleteRetiredButlers(ids) {
       stillLocked.push(id);
     }
   }
-  return { cliDeleted, stillLocked };
+  return { cliDeleted, stillLocked, skippedForeign };
 }
 
 function buildButlerInitPrompt() {
   return [
     "你是「Codex 桌面端线程调度管家」：绝不读代码、绝不跑终端，只按用户每条消息里的具体指令调用 mcp__codex_app__create_thread、mcp__codex_app__send_message_to_thread 或 mcp__codex_app__delete_thread，并严格输出要求的一行 JSON。",
+    "调用 mcp__codex_app__create_thread 时，必须严格只传消息中给出的顶层 JSON 字段（projectId 只写在 target.projectId 内，绝不要额外添加顶层 projectId 或其他多余字段）。",
     "本条消息只是初始化，现在不要调用任何工具，直接回复 READY。",
   ].join("\n");
 }
@@ -1939,6 +2043,29 @@ function extractSentMessagesFromItems(items) {
     }
   }
   return sent;
+}
+
+function extractFailedMcpCallsFromItems(items, toolName = null) {
+  const failed = [];
+  for (const it of items) {
+    if (it.type !== "mcpToolCall") continue;
+    if (toolName && it.tool !== toolName) continue;
+    const text = it.result?.content?.[0]?.text || "";
+    const isErr =
+      it.status === "failed" ||
+      it.status === "error" ||
+      it.error != null ||
+      /invalid arguments/i.test(text);
+    if (isErr) {
+      failed.push({
+        tool: it.tool,
+        status: it.status,
+        argumentsKeys: it.arguments && typeof it.arguments === "object" ? Object.keys(it.arguments) : [],
+        errorText: text || (it.error ? JSON.stringify(it.error) : "unknown_mcp_error"),
+      });
+    }
+  }
+  return failed;
 }
 
 function extractCompactJsonFromReply(reply) {
@@ -2440,11 +2567,9 @@ async function watchAppThread(
           ? lastState.turns[prevTurnCount] || null
           : lastState.latestTurn;
       const { items, toolCalls, newReply } = summarizeCollected();
-      const lastReply = !lastState.running
-        ? newReply !== undefined
-          ? newReply
-          : await getAppLastAgentReply(threadId)
-        : undefined;
+      // Never fall back to getAppLastAgentReply() on timeout — returning a stale reply
+      // from a previous turn causes butler dispatch/rotation to misread old thread IDs.
+      const lastReply = newReply !== undefined ? newReply : undefined;
       return {
         ok: true,
         reason: "timeout",
@@ -2468,7 +2593,25 @@ async function watchAppThread(
   }
 }
 
-async function dispatchButlerTurn(butler, message, timeoutSec = 45) {
+async function dispatchButlerTurn(
+  butler,
+  message,
+  timeoutSec = DEFAULT_BUTLER_TIMEOUT_SEC,
+  { forceQueue = false } = {}
+) {
+  const health = await inspectButlerHealth(butler);
+  if (!health.existsInStateDb) {
+    throw new Error(health.warning);
+  }
+  if (!health.projectMatch) {
+    throw new Error(health.warning);
+  }
+  if (!health.desktopLoaded && !forceQueue) {
+    throw new Error(
+      `${health.warning} (Pass --force-queue to queue anyway without an active Desktop lock.)`
+    );
+  }
+
   const before = await getAppThreadSnapshot(butler.threadId, { tail: 1, includeMeta: false });
   const qRes = await runCodexQueueFallback(butler.threadId, message, butler.cwd);
   if (!qRes.ok) {
@@ -2481,18 +2624,99 @@ async function dispatchButlerTurn(butler, message, timeoutSec = 45) {
     wakeOnError: false,
     pollMs: 400,
   });
-  touchButlerLastUsed(butler.threadId);
+
+  const turnStarted = watchRes.turnCount > before.turnCount || Boolean(watchRes.turn);
+  const completed = watchRes.reason === "turn_completed" && turnStarted;
+  if (turnStarted) {
+    touchButlerLastUsed(butler.threadId);
+  }
+
+  const createdThreads = turnStarted ? extractCreatedThreadsFromItems(watchRes.items || []) : [];
+  const deletedThreads = turnStarted ? extractDeletedThreadsFromItems(watchRes.items || []) : [];
+  const sentMessages = turnStarted ? extractSentMessagesFromItems(watchRes.items || []) : [];
+  const failedMcpCalls = turnStarted ? extractFailedMcpCallsFromItems(watchRes.items || []) : [];
+  const parsedJson = completed ? extractCompactJsonFromReply(watchRes.lastReply) : null;
+
+  let diagnostic = null;
+  if (!completed) {
+    const pendingQueuedAfter = await countPendingQueuedItems(butler.threadId);
+    const desktopLoadedAfter = isThreadLoadedInDesktop(butler.threadId);
+    const parts = [
+      `reason=${watchRes.reason}`,
+      `turnStarted=${turnStarted}`,
+      `desktopLoaded=${desktopLoadedAfter}`,
+    ];
+    if (pendingQueuedAfter !== null) parts.push(`pendingQueued=${pendingQueuedAfter}`);
+    if (qRes.resumeWarning) parts.push(`resumeWarning=${qRes.resumeWarning}`);
+    if (!turnStarted && !desktopLoadedAfter) {
+      parts.push(
+        `hint=Butler thread is not loaded in Codex Desktop; open codex://threads/${butler.threadId} in Desktop App to wake it up`
+      );
+    } else if (!turnStarted) {
+      parts.push(
+        `hint=Queued message was not picked up within ${timeoutSec}s (Desktop polls queued messages on a ~60s cadence; try increasing --timeout or clicking codex://threads/${butler.threadId} in Desktop App)`
+      );
+    }
+    diagnostic = parts.join(", ");
+  }
+
   return {
+    health,
     queue: qRes,
     watch: watchRes,
-    createdThreads: extractCreatedThreadsFromItems(watchRes.items || []),
-    deletedThreads: extractDeletedThreadsFromItems(watchRes.items || []),
-    sentMessages: extractSentMessagesFromItems(watchRes.items || []),
-    parsedJson: extractCompactJsonFromReply(watchRes.lastReply),
+    turnStarted,
+    completed,
+    diagnostic,
+    createdThreads,
+    deletedThreads,
+    sentMessages,
+    failedMcpCalls,
+    parsedJson,
   };
 }
 
-async function rotateButler({ model, thinking, cwd, title = "Codex 调度管家", deleteOldNow = false, timeoutSec = 45 } = {}) {
+function buildCreateThreadInstruction(prefix, createArgs, extraHint, responseSchemaExample) {
+  const allowedKeys = Object.keys(createArgs).join("、");
+  return `${prefix} 请原样使用下面 JSON 作为全部参数调用 mcp__codex_app__create_thread（顶层只能包含 ${allowedKeys} 这些字段，projectId 只在 target.projectId 内，绝不要额外添加顶层 projectId 或其他多余字段，绝不改写 prompt），${extraHint}。完成后只输出一行 JSON ${responseSchemaExample}：\n${JSON.stringify(createArgs)}`;
+}
+
+async function dispatchCreateThreadWithRetry(
+  butler,
+  { prefix, createArgs, extraHint, responseSchemaExample, timeoutSec = DEFAULT_BUTLER_TIMEOUT_SEC, forceQueue = false }
+) {
+  const prompt1 = buildCreateThreadInstruction(prefix, createArgs, extraHint, responseSchemaExample);
+  const firstRes = await dispatchButlerTurn(butler, prompt1, timeoutSec, { forceQueue });
+  if (firstRes.createdThreads.length > 0 || !firstRes.completed) {
+    return { ...firstRes, retriedInvalidArgs: false };
+  }
+
+  const invalidCall = firstRes.failedMcpCalls.find(
+    (c) => c.tool === "create_thread" && /invalid arguments/i.test(c.errorText || "")
+  );
+  if (!invalidCall) {
+    return { ...firstRes, retriedInvalidArgs: false };
+  }
+
+  const allowedKeys = Object.keys(createArgs).join("、");
+  const badKeys = invalidCall.argumentsKeys.filter((k) => !Object.prototype.hasOwnProperty.call(createArgs, k));
+  const badKeysNote =
+    badKeys.length > 0
+      ? `（你多传了顶层字段：${badKeys.join("、")}）`
+      : `（请检查是否多传了顶层 projectId 等多余字段）`;
+  const retryMsg = `[RETRY] 你上一轮调用 mcp__codex_app__create_thread 失败，返回 "${invalidCall.errorText}"${badKeysNote}。请严格**只传**下面 JSON 的顶层字段（${allowedKeys}），绝不传顶层 projectId 或任何额外字段，重新调用 mcp__codex_app__create_thread，${extraHint}。完成后只输出一行 JSON ${responseSchemaExample}：\n${JSON.stringify(createArgs)}`;
+  const secondRes = await dispatchButlerTurn(butler, retryMsg, timeoutSec, { forceQueue });
+  return { ...secondRes, retriedInvalidArgs: true, firstAttemptError: invalidCall.errorText };
+}
+
+async function rotateButler({
+  model,
+  thinking,
+  cwd,
+  title = "Codex 调度管家",
+  deleteOldNow = false,
+  timeoutSec = DEFAULT_BUTLER_TIMEOUT_SEC,
+  forceQueue = false,
+} = {}) {
   const oldButler = requireButlerConfig();
   const target = cwd
     ? resolveProjectTarget(cwd, oldButler.cwd)
@@ -2511,6 +2735,7 @@ async function rotateButler({ model, thinking, cwd, title = "Codex 调度管家"
 
   const butlerModel = model || oldButler.model || DEFAULT_BUTLER_MODEL;
   const butlerThinking = thinking || oldButler.thinking || DEFAULT_BUTLER_THINKING;
+  const expectedButlerCwd = target.cwd || oldButler.cwd;
 
   const rotateArgs = {
     target: {
@@ -2524,38 +2749,71 @@ async function rotateButler({ model, thinking, cwd, title = "Codex 调度管家"
   };
   if (butlerModel) rotateArgs.model = butlerModel;
 
-  const requiredKeys = Object.keys(rotateArgs).join("、");
-  const turnRes = await dispatchButlerTurn(
-    oldButler,
-    `[ROTATE] 请原样使用下面 JSON 作为全部参数调用 mcp__codex_app__create_thread（必须保留 ${requiredKeys} 所有字段），不要执行其他操作，完成后只输出一行 JSON {"ok":true,"butler_id":"<新ID>"}：\n${JSON.stringify(rotateArgs)}`,
-    timeoutSec
-  );
+  const turnRes = await dispatchCreateThreadWithRetry(oldButler, {
+    prefix: "[ROTATE]",
+    createArgs: rotateArgs,
+    extraHint: "不要执行其他操作",
+    responseSchemaExample: '{"ok":true,"butler_id":"<新ID>"}',
+    timeoutSec,
+    forceQueue,
+  });
 
+  // Strict verification: NEVER fall back to parsedJson.thread_id (prevents hijacking formal task threads)
+  // and NEVER trust parsedJson when the rotation turn did not actually complete.
+  const created = turnRes.createdThreads[0] || null;
   const newButlerId =
-    turnRes.createdThreads[0]?.threadId ||
-    turnRes.parsedJson?.butler_id ||
-    turnRes.parsedJson?.thread_id ||
-    null;
+    created?.threadId ||
+    (turnRes.completed ? turnRes.parsedJson?.butler_id || null : null);
 
   if (!newButlerId) {
+    const failedInfo =
+      turnRes.failedMcpCalls.length > 0
+        ? `, mcpErrors=${JSON.stringify(turnRes.failedMcpCalls)}`
+        : "";
+    const diagInfo = turnRes.diagnostic ? `, ${turnRes.diagnostic}` : "";
     throw new Error(
-      `Butler rotation failed to create a new butler thread (reason=${turnRes.watch.reason}, reply=${turnRes.watch.lastReply || ""})`
+      `Butler rotation failed to create a new butler thread (reason=${turnRes.watch.reason}${diagInfo}${failedInfo}, reply=${turnRes.watch.lastReply || ""})`
+    );
+  }
+
+  const knownIds = new Set([
+    oldButler.threadId,
+    ...(oldButler.history || []).map((h) => h.threadId).filter(Boolean),
+  ]);
+  if (knownIds.has(newButlerId)) {
+    throw new Error(
+      `Butler rotation returned an existing thread ID (${newButlerId}) instead of a fresh butler thread. Aborting rotation to protect butler.json.`
     );
   }
 
   // Wait for the new butler thread to finish its READY initialization turn so oldButler is 100% idle
+  const initTimeoutSec = Math.max(Number(timeoutSec) || DEFAULT_BUTLER_TIMEOUT_SEC, DEFAULT_BUTLER_TIMEOUT_SEC);
   const initWatch = await watchAppThread(newButlerId, {
     sinceOrdinal: 0,
     prevTurnCount: 0,
-    timeoutSec: 35,
+    timeoutSec: initTimeoutSec,
     pollMs: 350,
   });
+
+  // Verify the created thread actually resides in the butler project before updating butler.json
+  let newMeta = null;
+  try {
+    newMeta = await getAppThreadMeta(newButlerId);
+  } catch {}
+  if (newMeta?.cwd && expectedButlerCwd) {
+    const cleanNewCwd = String(newMeta.cwd).replace(/^\\\\\?\\/, "");
+    if (isSameOrSubPath(cleanNewCwd, expectedButlerCwd) !== "exact") {
+      throw new Error(
+        `Butler rotation safety check failed: thread ${newButlerId} belongs to "${cleanNewCwd}", not butler project "${expectedButlerCwd}". Aborting without modifying butler.json.`
+      );
+    }
+  }
 
   const newButler = writeButlerConfig({
     threadId: newButlerId,
     projectId,
     projectName: target.matchedProject?.name || oldButler.projectName || null,
-    cwd: target.cwd || oldButler.cwd,
+    cwd: expectedButlerCwd,
     model: butlerModel,
     thinking: butlerThinking,
     defaultTaskModel: oldButler.defaultTaskModel || null,
@@ -2569,11 +2827,12 @@ async function rotateButler({ model, thinking, cwd, title = "Codex 调度管家"
       const delRes = await dispatchButlerTurn(
         newButler,
         buildDeleteMsg(oldButler.threadId),
-        30
+        timeoutSec,
+        { forceQueue }
       );
       oldDeleted =
         delRes.deletedThreads.some((d) => d.threadId === oldButler.threadId && d.deleted) ||
-        Boolean(delRes.parsedJson?.ok);
+        Boolean(delRes.completed && delRes.parsedJson?.ok);
     } catch {
       const cliDel = await runCodexDeleteCli(oldButler.threadId);
       oldDeleted = cliDel.ok;
@@ -2587,6 +2846,7 @@ async function rotateButler({ model, thinking, cwd, title = "Codex 调度管家"
     newButler,
     initReason: initWatch.reason,
     initReply: initWatch.lastReply,
+    retriedInvalidArgs: turnRes.retriedInvalidArgs,
     oldDeleted,
   };
 }
@@ -2608,12 +2868,14 @@ async function handleAppCommand(positional, flags, callerCwd) {
         snapshot = { error: e.message };
       }
       const cache = await inspectButlerCacheState(cfg);
+      const health = await inspectButlerHealth(cfg);
       const retiredIds = getRetiredButlerIds(cfg, cfg.threadId);
       return {
         ok: true,
         configured: true,
         configPath: BUTLER_CONFIG_PATH,
         butler: cfg,
+        health,
         cache,
         turnCount: snapshot?.turnCount ?? null,
         running: snapshot?.running ?? null,
@@ -2665,7 +2927,8 @@ async function handleAppCommand(positional, flags, callerCwd) {
         defaultTaskModel: flags["default-model"] || existingCfg?.defaultTaskModel || DEFAULT_TASK_MODEL,
         defaultTaskThinking: flags["default-thinking"] || existingCfg?.defaultTaskThinking || DEFAULT_TASK_THINKING,
       });
-      return { ok: true, configPath: BUTLER_CONFIG_PATH, butler: saved };
+      const health = await inspectButlerHealth(saved);
+      return { ok: true, configPath: BUTLER_CONFIG_PATH, butler: saved, health };
     }
 
     if (action === "rotate") {
@@ -2675,7 +2938,8 @@ async function handleAppCommand(positional, flags, callerCwd) {
         cwd: flags.cwd,
         title: flags.title || "Codex 调度管家",
         deleteOldNow: Boolean(flags["delete-old"]),
-        timeoutSec: flags.timeout ? Number(flags.timeout) : 45,
+        timeoutSec: flags.timeout ? Number(flags.timeout) : DEFAULT_BUTLER_TIMEOUT_SEC,
+        forceQueue: Boolean(flags["force-queue"]),
       });
       return res;
     }
@@ -2692,15 +2956,30 @@ async function handleAppCommand(positional, flags, callerCwd) {
       }
 
       // Step 1: Try 0-token CLI delete first (succeeds whenever Desktop App does not hold a writer lock)
-      const { cliDeleted, stillLocked } = await tryCliDeleteRetiredButlers(filtered);
+      // Safety guardrail: refuse to delete threads belonging to a different project than cfg.cwd.
+      const { cliDeleted, stillLocked, skippedForeign } = await tryCliDeleteRetiredButlers(filtered, cfg.cwd);
       const results = cliDeleted.map((id) => ({ threadId: id, deleted: true, method: "cli_delete_zero_token" }));
+      for (const s of skippedForeign) {
+        results.push({
+          threadId: s.threadId,
+          deleted: false,
+          method: "skipped_foreign_project",
+          cwd: s.cwd,
+          expectedButlerCwd: s.expectedButlerCwd,
+        });
+      }
 
       // Step 2: For any threads still locked by Desktop App, batch-delete in ONE butler MCP turn
       if (stillLocked.length > 0 && !flags["cli-only"]) {
         const delMsg = stillLocked.length === 1 ? buildDeleteMsg(stillLocked[0]) : buildBatchDeleteMsg(stillLocked);
         let mcpDeletedSet = new Set();
         try {
-          const delRes = await dispatchButlerTurn(cfg, delMsg, 45);
+          const delRes = await dispatchButlerTurn(
+            cfg,
+            delMsg,
+            flags.timeout ? Number(flags.timeout) : DEFAULT_BUTLER_TIMEOUT_SEC,
+            { forceQueue: Boolean(flags["force-queue"]) }
+          );
           for (const d of delRes.deletedThreads) {
             if (d.deleted) mcpDeletedSet.add(d.threadId);
           }
@@ -2739,9 +3018,11 @@ async function handleAppCommand(positional, flags, callerCwd) {
     }
 
     let activeButler = requireButlerConfig();
+    const butlerTimeoutSec = flags.timeout ? Number(flags.timeout) : DEFAULT_BUTLER_TIMEOUT_SEC;
+    const forceQueue = Boolean(flags["force-queue"]);
     const cacheBefore = await inspectButlerCacheState(activeButler);
-    // Default policy: rotate automatically when GPT prompt cache expired (>= 30 min) or --rotate is explicitly set;
-    // reuse hot-cache active butler when < 30 min (or when --no-rotate is passed).
+    // Default policy: rotate automatically when butler context reaches threshold (>= 75k tokens) or --rotate is explicitly set;
+    // reuse active butler when below threshold (or when --no-rotate is passed).
     const shouldRotate = flags["no-rotate"] ? false : Boolean(flags.rotate || cacheBefore.expired);
     let rotatedFrom = null;
 
@@ -2750,7 +3031,8 @@ async function handleAppCommand(positional, flags, callerCwd) {
         model: flags["butler-model"],
         thinking: flags["butler-thinking"],
         deleteOldNow: false,
-        timeoutSec: flags.timeout ? Number(flags.timeout) : 45,
+        timeoutSec: butlerTimeoutSec,
+        forceQueue,
       });
       activeButler = rot.newButler;
       rotatedFrom = rot.oldButlerId;
@@ -2760,9 +3042,9 @@ async function handleAppCommand(positional, flags, callerCwd) {
     // then piggyback any Desktop-locked retired butlers into this same [DISPATCH] turn (0 extra turns!).
     const skipAutoPrune = Boolean(flags["keep-retired"]);
     const retiredBefore = skipAutoPrune ? [] : getRetiredButlerIds(readButlerConfig(), activeButler.threadId);
-    const { cliDeleted, stillLocked } = retiredBefore.length > 0
-      ? await tryCliDeleteRetiredButlers(retiredBefore)
-      : { cliDeleted: [], stillLocked: [] };
+    const { cliDeleted, stillLocked, skippedForeign } = retiredBefore.length > 0
+      ? await tryCliDeleteRetiredButlers(retiredBefore, activeButler.cwd)
+      : { cliDeleted: [], stillLocked: [], skippedForeign: [] };
 
     const taskModel = flags.model || activeButler.defaultTaskModel || DEFAULT_TASK_MODEL;
     const taskThinking = flags.thinking || activeButler.defaultTaskThinking || DEFAULT_TASK_THINKING;
@@ -2782,17 +3064,27 @@ async function handleAppCommand(positional, flags, callerCwd) {
       stillLocked.length > 0
         ? `并在同一轮依次调用 mcp__codex_app__delete_thread（hostId="local", source="codex"）删除以下已退役旧管家：${JSON.stringify(stillLocked)}`
         : "不要删除其他会话";
-    const turnRes = await dispatchButlerTurn(
-      activeButler,
-      `[DISPATCH] 请原样使用下面 JSON 作为全部参数调用 mcp__codex_app__create_thread（必须保留 target、prompt 及所有给出的字段，绝不改写 prompt），${delHint}。完成后只输出一行 JSON {"ok":true,"thread_id":"<新ID>","deleted_ids":${JSON.stringify(stillLocked)}}：\n${JSON.stringify(createArgs)}`,
-      flags.timeout ? Number(flags.timeout) : 45
-    );
+    const turnRes = await dispatchCreateThreadWithRetry(activeButler, {
+      prefix: "[DISPATCH]",
+      createArgs,
+      extraHint: delHint,
+      responseSchemaExample: `{"ok":true,"thread_id":"<新ID>","deleted_ids":${JSON.stringify(stillLocked)}}`,
+      timeoutSec: butlerTimeoutSec,
+      forceQueue,
+    });
 
     const created = turnRes.createdThreads[0] || null;
-    const newThreadId = created?.threadId || turnRes.parsedJson?.thread_id || null;
+    const newThreadId =
+      created?.threadId ||
+      (turnRes.completed ? turnRes.parsedJson?.thread_id || null : null);
     if (!newThreadId) {
+      const failedInfo =
+        turnRes.failedMcpCalls.length > 0
+          ? `, mcpErrors=${JSON.stringify(turnRes.failedMcpCalls)}`
+          : "";
+      const diagInfo = turnRes.diagnostic ? `, ${turnRes.diagnostic}` : "";
       throw new Error(
-        `Butler failed to create formal thread (reason=${turnRes.watch.reason}, reply=${turnRes.watch.lastReply || ""})`
+        `Butler failed to create formal thread (reason=${turnRes.watch.reason}${diagInfo}${failedInfo}, reply=${turnRes.watch.lastReply || ""})`
       );
     }
 
@@ -2824,14 +3116,16 @@ async function handleAppCommand(positional, flags, callerCwd) {
       cwd: resolved.cwd,
       project: resolved.matchedProject || { id: projectId },
       title: created?.title || flags.title || null,
-      model: created?.model || flags.model || null,
-      thinking: created?.thinking || flags.thinking || null,
+      model: created?.model || taskModel || null,
+      thinking: created?.thinking || taskThinking || null,
       butlerThreadId: activeButler.threadId,
       butlerCacheBefore: cacheBefore,
       rotatedFrom,
+      retriedInvalidArgs: turnRes.retriedInvalidArgs,
       retiredCleaned: {
         cliZeroToken: cliDeleted,
         piggybackMcp: mcpDeletedRetired,
+        skippedForeign,
       },
       butlerRegistryPath: BUTLER_CONFIG_PATH,
       butlerDurationMs: turnRes.watch.turn?.duration_ms ?? null,
@@ -2840,6 +3134,8 @@ async function handleAppCommand(positional, flags, callerCwd) {
 
   if (sub === "refresh") {
     let butler = requireButlerConfig();
+    const butlerTimeoutSec = flags.timeout ? Number(flags.timeout) : DEFAULT_BUTLER_TIMEOUT_SEC;
+    const forceQueue = Boolean(flags["force-queue"]);
     const cacheBefore = await inspectButlerCacheState(butler);
     const shouldRotate = flags["no-rotate"] ? false : Boolean(flags.rotate || cacheBefore.expired);
     let rotatedFrom = null;
@@ -2848,16 +3144,17 @@ async function handleAppCommand(positional, flags, callerCwd) {
         model: flags["butler-model"],
         thinking: flags["butler-thinking"],
         deleteOldNow: false,
-        timeoutSec: flags.timeout ? Number(flags.timeout) : 45,
+        timeoutSec: butlerTimeoutSec,
+        forceQueue,
       });
       butler = rot.newButler;
       rotatedFrom = rot.oldButlerId;
     }
 
     const retiredBefore = flags["keep-retired"] ? [] : getRetiredButlerIds(readButlerConfig(), butler.threadId);
-    const { cliDeleted, stillLocked } = retiredBefore.length > 0
-      ? await tryCliDeleteRetiredButlers(retiredBefore)
-      : { cliDeleted: [], stillLocked: [] };
+    const { cliDeleted, stillLocked, skippedForeign } = retiredBefore.length > 0
+      ? await tryCliDeleteRetiredButlers(retiredBefore, butler.cwd)
+      : { cliDeleted: [], stillLocked: [], skippedForeign: [] };
 
     const resolved = flags.cwd ? resolveProjectTarget(flags.cwd, callerCwd) : null;
     const projectId = flags["project-id"] || resolved?.matchedProject?.id || butler.projectId;
@@ -2878,17 +3175,21 @@ async function handleAppCommand(positional, flags, callerCwd) {
       stillLocked.length > 0
         ? `，并顺手调用 mcp__codex_app__delete_thread 删除以下已退役旧管家：${JSON.stringify(stillLocked)}`
         : "";
-    const turnRes = await dispatchButlerTurn(
-      butler,
-      `[REFRESH] 请原样使用下面 JSON 调用 mcp__codex_app__create_thread 创建一个临时低消耗对话以刷新侧边栏列表，拿到新 threadId 后立刻在同一轮调用 mcp__codex_app__delete_thread（hostId="local", source="codex", threadId=<新ID>）删除该临时对话${extraDel}。完成后只输出一行 JSON {"ok":true,"refreshed":true,"temp_thread_id":"<临时ID>","deleted":true}：\n${JSON.stringify(refreshArgs)}`,
-      flags.timeout ? Number(flags.timeout) : 45
-    );
+    const turnRes = await dispatchCreateThreadWithRetry(butler, {
+      prefix: "[REFRESH]",
+      createArgs: refreshArgs,
+      extraHint: `创建一个临时低消耗对话以刷新侧边栏列表，拿到新 threadId 后立刻在同一轮调用 mcp__codex_app__delete_thread（hostId="local", source="codex", threadId=<新ID>）删除该临时对话${extraDel}`,
+      responseSchemaExample: '{"ok":true,"refreshed":true,"temp_thread_id":"<临时ID>","deleted":true}',
+      timeoutSec: butlerTimeoutSec,
+      forceQueue,
+    });
 
     const tempThreadId =
-      turnRes.createdThreads[0]?.threadId || turnRes.parsedJson?.temp_thread_id || null;
+      turnRes.createdThreads[0]?.threadId ||
+      (turnRes.completed ? turnRes.parsedJson?.temp_thread_id || null : null);
     let deleted =
       Boolean(tempThreadId && turnRes.deletedThreads.some((d) => d.threadId === tempThreadId && d.deleted)) ||
-      Boolean(turnRes.parsedJson?.deleted);
+      Boolean(turnRes.completed && turnRes.parsedJson?.deleted);
 
     const mcpDeletedRetired = [];
     for (const d of turnRes.deletedThreads) {
@@ -2902,15 +3203,27 @@ async function handleAppCommand(positional, flags, callerCwd) {
       const delRes = await dispatchButlerTurn(
         butler,
         buildDeleteMsg(tempThreadId),
-        30
+        butlerTimeoutSec,
+        { forceQueue }
       );
       deleted =
         delRes.deletedThreads.some((d) => d.threadId === tempThreadId && d.deleted) ||
-        Boolean(delRes.parsedJson?.ok);
+        Boolean(delRes.completed && delRes.parsedJson?.ok);
       if (!deleted) {
         const cliDel = await runCodexDeleteCli(tempThreadId);
         deleted = cliDel.ok;
       }
+    }
+
+    if (!tempThreadId) {
+      const failedInfo =
+        turnRes.failedMcpCalls.length > 0
+          ? `, mcpErrors=${JSON.stringify(turnRes.failedMcpCalls)}`
+          : "";
+      const diagInfo = turnRes.diagnostic ? `, ${turnRes.diagnostic}` : "";
+      throw new Error(
+        `Butler failed to refresh sidebar (reason=${turnRes.watch.reason}${diagInfo}${failedInfo}, reply=${turnRes.watch.lastReply || ""})`
+      );
     }
 
     return {
@@ -2921,9 +3234,11 @@ async function handleAppCommand(positional, flags, callerCwd) {
       butlerThreadId: butler.threadId,
       butlerCacheBefore: cacheBefore,
       rotatedFrom,
+      retriedInvalidArgs: turnRes.retriedInvalidArgs,
       retiredCleaned: {
         cliZeroToken: cliDeleted,
         piggybackMcp: mcpDeletedRetired,
+        skippedForeign,
       },
       durationMs: turnRes.watch.turn?.duration_ms ?? null,
     };
@@ -2947,6 +3262,8 @@ async function handleAppCommand(positional, flags, callerCwd) {
       throw new Error("Cannot steer the active butler thread via itself; use `app send` or rotate butler first.");
     }
 
+    const butlerTimeoutSec = flags.timeout ? Number(flags.timeout) : DEFAULT_BUTLER_TIMEOUT_SEC;
+    const forceQueue = Boolean(flags["force-queue"]);
     const cacheBefore = await inspectButlerCacheState(activeButler);
     const shouldRotate = flags["no-rotate"] ? false : Boolean(flags.rotate || cacheBefore.expired);
     let rotatedFrom = null;
@@ -2956,7 +3273,8 @@ async function handleAppCommand(positional, flags, callerCwd) {
         model: flags["butler-model"],
         thinking: flags["butler-thinking"],
         deleteOldNow: false,
-        timeoutSec: flags.timeout ? Number(flags.timeout) : 45,
+        timeoutSec: butlerTimeoutSec,
+        forceQueue,
       });
       activeButler = rot.newButler;
       rotatedFrom = rot.oldButlerId;
@@ -2964,9 +3282,9 @@ async function handleAppCommand(positional, flags, callerCwd) {
 
     const skipAutoPrune = Boolean(flags["keep-retired"]);
     const retiredBefore = skipAutoPrune ? [] : getRetiredButlerIds(readButlerConfig(), activeButler.threadId);
-    const { cliDeleted, stillLocked } = retiredBefore.length > 0
-      ? await tryCliDeleteRetiredButlers(retiredBefore)
-      : { cliDeleted: [], stillLocked: [] };
+    const { cliDeleted, stillLocked, skippedForeign } = retiredBefore.length > 0
+      ? await tryCliDeleteRetiredButlers(retiredBefore, activeButler.cwd)
+      : { cliDeleted: [], stillLocked: [], skippedForeign: [] };
 
     const sendArgs = {
       threadId: sessionId,
@@ -2982,14 +3300,20 @@ async function handleAppCommand(positional, flags, callerCwd) {
 
     const turnRes = await dispatchButlerTurn(
       activeButler,
-      `[STEER] 请原样使用下面 JSON 作为全部参数调用 mcp__codex_app__send_message_to_thread（必须保留 threadId、prompt 及所有给出的字段，绝不改写 prompt），${delHint}。完成后只输出一行 JSON {"ok":true,"thread_id":${JSON.stringify(sessionId)},"deleted_ids":${JSON.stringify(stillLocked)}}：\n${JSON.stringify(sendArgs)}`,
-      flags.timeout ? Number(flags.timeout) : 45
+      `[STEER] 请原样使用下面 JSON 作为全部参数调用 mcp__codex_app__send_message_to_thread（必须保留 threadId、prompt 及所有给出的字段，绝不改写 prompt，不要额外添加未给出字段），${delHint}。完成后只输出一行 JSON {"ok":true,"thread_id":${JSON.stringify(sessionId)},"deleted_ids":${JSON.stringify(stillLocked)}}：\n${JSON.stringify(sendArgs)}`,
+      butlerTimeoutSec,
+      { forceQueue }
     );
 
     const sentMatch = turnRes.sentMessages.find((s) => s.threadId === sessionId) || turnRes.sentMessages[0] || null;
     if (!sentMatch) {
+      const failedInfo =
+        turnRes.failedMcpCalls.length > 0
+          ? `, mcpErrors=${JSON.stringify(turnRes.failedMcpCalls)}`
+          : "";
+      const diagInfo = turnRes.diagnostic ? `, ${turnRes.diagnostic}` : "";
       throw new Error(
-        `Butler failed to steer thread ${sessionId} via send_message_to_thread (reason=${turnRes.watch.reason}, reply=${turnRes.watch.lastReply || ""})`
+        `Butler failed to steer thread ${sessionId} via send_message_to_thread (reason=${turnRes.watch.reason}${diagInfo}${failedInfo}, reply=${turnRes.watch.lastReply || ""})`
       );
     }
 
@@ -3025,6 +3349,7 @@ async function handleAppCommand(positional, flags, callerCwd) {
       retiredCleaned: {
         cliZeroToken: cliDeleted,
         piggybackMcp: mcpDeletedRetired,
+        skippedForeign,
       },
       mcpCallDurationMs: sentMatch.durationMs,
       butlerDurationMs: turnRes.watch.turn?.duration_ms ?? null,
@@ -3202,11 +3527,12 @@ async function handleAppCommand(positional, flags, callerCwd) {
         const delRes = await dispatchButlerTurn(
           butler,
           buildDeleteMsg(sessionId),
-          30
+          flags.timeout ? Number(flags.timeout) : DEFAULT_BUTLER_TIMEOUT_SEC,
+          { forceQueue: Boolean(flags["force-queue"]) }
         );
         const deleted =
           delRes.deletedThreads.some((d) => d.threadId === sessionId && d.deleted) ||
-          Boolean(delRes.parsedJson?.ok);
+          Boolean(delRes.completed && delRes.parsedJson?.ok);
         if (deleted) {
           deleteWatchState(sessionId);
           return { ok: true, method: "mcp_delete_thread", sessionId, deleted: true };
@@ -3247,16 +3573,16 @@ Usage (ACP Full-Control Mode):
   node codex-bridge.mjs queue <sessionId> (--text "..." | --text-file <file> | --stdin) [--cwd <dir-or-project>]
 
 Usage (Desktop App Soft-Takeover Mode — Instant Sidebar Visibility):
-  node codex-bridge.mjs app butler [status | list | set <threadId> [--cwd <project>] | rotate [--delete-old] | prune [threadId] [--cli-only]]
-  node codex-bridge.mjs app new [--cwd <dir-or-project>] [--title "..."] [--model <m>] [--thinking <low|medium|high>] [--rotate | --no-rotate] [--keep-retired] (--text "..." | --stdin)
-  node codex-bridge.mjs app steer <sessionId> [--model <m>] [--thinking <low|medium|high|xhigh>] [--rotate | --no-rotate] [--keep-retired] (--text "..." | --text-file <file> | --stdin)
+  node codex-bridge.mjs app butler [status | list | set <threadId> [--cwd <project>] | rotate [--delete-old] [--timeout <sec>] [--force-queue] | prune [threadId] [--cli-only] [--force-queue]]
+  node codex-bridge.mjs app new [--cwd <dir-or-project>] [--title "..."] [--model <m>] [--thinking <low|medium|high>] [--rotate | --no-rotate] [--keep-retired] [--timeout <sec>] [--force-queue] (--text "..." | --stdin)
+  node codex-bridge.mjs app steer <sessionId> [--model <m>] [--thinking <low|medium|high|xhigh>] [--rotate | --no-rotate] [--keep-retired] [--timeout <sec>] [--force-queue] (--text "..." | --text-file <file> | --stdin)
   node codex-bridge.mjs app send <sessionId> (--text "..." | --text-file <file> | --stdin) [--cwd <dir-or-project>]
   node codex-bridge.mjs app ask <sessionId> (--text "..." | --text-file <file> | --stdin) [--cwd <dir-or-project>] [--timeout <sec>] [--stall-timeout <sec>] [--error-streak <n>] [--wake-on-file-change|--no-wake-on-file-change] [--poll-ms <ms>]
   node codex-bridge.mjs app watch <sessionId> [--since <ordinal>] [--prev-turns <n>] [--timeout <sec>] [--stall-timeout <sec>] [--error-streak <n>] [--wake-on-file-change|--no-wake-on-file-change] [--wake-on-error|--no-wake-on-error] [--poll-ms <ms>]
   node codex-bridge.mjs app status <sessionId> [--tail <n>]
   node codex-bridge.mjs app read <sessionId> [--since <ordinal> | --tail <n>]
-  node codex-bridge.mjs app delete <sessionId> [--cli]
-  node codex-bridge.mjs app refresh [--cwd <dir-or-project>] [--rotate | --no-rotate]
+  node codex-bridge.mjs app delete <sessionId> [--cli] [--timeout <sec>] [--force-queue]
+  node codex-bridge.mjs app refresh [--cwd <dir-or-project>] [--rotate | --no-rotate] [--timeout <sec>] [--force-queue]
 `);
 }
 

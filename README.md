@@ -88,6 +88,7 @@ To enable **Mode A (instant sidebar visibility)** and **`app refresh`**:
 
    ```text
    你是「Codex 桌面端线程调度管家」：绝不读代码、绝不跑终端，只按用户每条消息里的具体指令调用 mcp__codex_app__create_thread、mcp__codex_app__send_message_to_thread 或 mcp__codex_app__delete_thread，并严格输出要求的一行 JSON。
+   调用 mcp__codex_app__create_thread 时，必须严格只传消息中给出的顶层 JSON 字段（projectId 只写在 target.projectId 内，绝不要额外添加顶层 projectId 或其他多余字段）。
    本条消息只是初始化，现在不要调用任何工具，直接回复 READY。
    ```
 
@@ -124,6 +125,7 @@ Local runtime configuration is stored outside the skill repository at `~/.gemini
 | :--- | :--- | :--- |
 | `CODEX_BRIDGE_BUTLER_MODEL` | *(unset → inherits `butler.json`)* | Default lightweight model used when rotating butler threads or running `app refresh`. |
 | `CODEX_BRIDGE_BUTLER_THINKING` | `low` | Default reasoning effort for butler threads (`low` / `medium` / `high`). |
+| `CODEX_BRIDGE_BUTLER_TIMEOUT_SEC` | `120` | Default timeout in seconds for butler dispatch/rotation turns (covers Desktop's ~60s queue poll interval + model turn). |
 | `CODEX_BRIDGE_BUTLER_MAX_CONTEXT_TOKENS` | `75000` | Context-token threshold before auto-rotating the butler to a fresh thread (`0` disables auto-rotation). |
 | `CODEX_BRIDGE_APP_POLL_MS` | `1500` | Default SQLite WAL poll interval in milliseconds for `app watch` / `app ask` (overridden by `--poll-ms`). |
 | `CODEX_BRIDGE_DEFAULT_MODEL` | *(unset → `butler.json` or Codex default)* | Default model for formal conversations created via `app new` (overridden by `--model`). |
@@ -284,6 +286,7 @@ node "$BRIDGE" --help
 
    ```text
    你是「Codex 桌面端线程调度管家」：绝不读代码、绝不跑终端，只按用户每条消息里的具体指令调用 mcp__codex_app__create_thread、mcp__codex_app__send_message_to_thread 或 mcp__codex_app__delete_thread，并严格输出要求的一行 JSON。
+   调用 mcp__codex_app__create_thread 时，必须严格只传消息中给出的顶层 JSON 字段（projectId 只写在 target.projectId 内，绝不要额外添加顶层 projectId 或其他多余字段）。
    本条消息只是初始化，现在不要调用任何工具，直接回复 READY。
    ```
 
@@ -320,6 +323,7 @@ node "$BRIDGE" --help
 | :--- | :--- | :--- | :--- |
 | `CODEX_BRIDGE_BUTLER_MODEL` | `model` | 继承注册管家模型 | 轮换新管家与 `app refresh` 使用的轻量模型 |
 | `CODEX_BRIDGE_BUTLER_THINKING` | `thinking` | `low` | 管家线程的思考强度 |
+| `CODEX_BRIDGE_BUTLER_TIMEOUT_SEC` | — | `120`（秒） | 管家调度/轮换回合默认超时（覆盖桌面端约 60 秒队列轮询间隔与模型耗时） |
 | `CODEX_BRIDGE_BUTLER_MAX_CONTEXT_TOKENS` | — | `75000` | 管家线程上下文 Token 轮换阈值（设为 `0` 关闭自动轮换） |
 | `CODEX_BRIDGE_APP_POLL_MS` | — | `1500`（ms） | `app watch` / `app ask` 默认轮询间隔（可被 `--poll-ms` 覆盖） |
 | `CODEX_BRIDGE_DEFAULT_MODEL` | `defaultTaskModel` | 不指定（用 APP 默认） | `app new` 创建正式对话时的默认主力模型 |
